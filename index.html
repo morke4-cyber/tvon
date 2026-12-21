@@ -54,7 +54,7 @@ video{flex:1;min-height:0;width:100%;object-fit:contain;background:#000;border-r
       <option value="15">Máxima (15 Mbps)</option>
     </select>
     <button id="go">Escolher tela e transmitir</button>
-    <p style="margin:14px 0 0;font-size:13px">Para enviar o som do filme, marque "Compartilhar áudio" na janela que abrir. Use Chrome ou Edge.</p>
+    <p style="margin:14px 0 0;font-size:13px">Para enviar o som do filme, marque "Compartilhar áudio" na janela que abrir. Use Chrome, Edge ou Opera. No Opera, desligue a VPN do navegador.</p>
   </section>
 
   <section id="stage" hidden>
@@ -103,7 +103,12 @@ function painel(quem, pc, c) {
     ' · candidatos meus: ' + (c.loc.length ? c.loc.join(',') : 'nenhum') + ' · recebidos: ' + c.rec;
 }
 
-const idSala = Math.random().toString(36).slice(2, 10);
+let idSala;
+try { idSala = localStorage.getItem('sala'); } catch (e) {}
+if (!idSala) {
+  idSala = Math.random().toString(36).slice(2, 10);
+  try { localStorage.setItem('sala', idSala); } catch (e) {}
+}
 $('link0').value = location.origin + location.pathname + '?sala=' + idSala;
 $('copy0').onclick = async () => {
   try { await navigator.clipboard.writeText($('link0').value); } catch (e) { $('link0').select(); document.execCommand('copy'); }
@@ -116,6 +121,18 @@ const CAPTURA = {
   audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
 };
 let somLigado = true, previa = false;
+
+/* Se o navegador não aceitar os ajustes de qualidade, tenta a captura simples. */
+async function capturar() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia)
+    throw new Error('este navegador não permite capturar a tela (abra o site com https)');
+  try { return await navigator.mediaDevices.getDisplayMedia(CAPTURA); }
+  catch (e) {
+    if (e.name === 'NotAllowedError' || e.name === 'AbortError') throw e;
+    console.warn('Captura avançada recusada', e);
+    return navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+  }
+}
 
 let sb, canal, stream;
 let eu = Math.random().toString(36).slice(2, 10);   // meu "endereço" na sala
@@ -153,14 +170,21 @@ function abrirCanal(sala, aoReceber, aoStatus) {
 }
 const enviar = (to, type, data) => canal.send({ type: 'broadcast', event: 'sig', payload: { to, from: eu, type, data } });
 
+const mostrarErro = e => status('Erro: ' + ((e && e.message) || e), true);
+window.addEventListener('error', ev => mostrarErro(ev.message));
+window.addEventListener('unhandledrejection', ev => mostrarErro(ev.reason));
+
 if (salaURL) assistir(salaURL); else show('home');
 $('go').onclick = transmitir;
 
 /* ---------- QUEM TRANSMITE ---------- */
 async function transmitir() {
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia(CAPTURA);
-  } catch (e) { status('Transmissão cancelada.', true); return; }
+    stream = await capturar();
+  } catch (e) {
+    status(e.name === 'NotAllowedError' ? 'Transmissão cancelada ou bloqueada pelo navegador.' : 'Não deu para capturar a tela: ' + e.message, true);
+    return;
+  }
 
   const vt = stream.getVideoTracks()[0];
   vt.contentHint = 'motion';               // prioriza fluidez (fps)
@@ -196,7 +220,7 @@ async function transmitir() {
     previa = !previa;
     video.hidden = !previa; $('aviso').hidden = previa;
     video.srcObject = previa ? stream : null;
-    if (previa) { video.muted = true; video.play(); }
+    if (previa) { video.muted = true; video.play().catch(() => {}); }
     $('btnPrev').textContent = previa ? 'Ocultar prévia' : 'Mostrar prévia';
   };
   $('btnSom').onclick = () => { somLigado = !somLigado; atualizarSom(); };
@@ -247,7 +271,7 @@ function atualizarSom() {
 
 async function trocarTela() {
   let novo;
-  try { novo = await navigator.mediaDevices.getDisplayMedia(CAPTURA); } catch (e) { return; }   // cancelou: continua como está
+  try { novo = await capturar(); } catch (e) { return; }   // cancelou: continua como está
   const nv = novo.getVideoTracks()[0], na = novo.getAudioTracks()[0] || null;
   nv.contentHint = 'motion';
   nv.onended = () => { location.href = location.pathname; };
@@ -262,7 +286,7 @@ async function trocarTela() {
   }
   stream.getTracks().forEach(t => { t.onended = null; t.stop(); });   // soltar a tela antiga
   stream = novo;
-  if (previa) { video.srcObject = stream; video.muted = true; video.play(); }
+  if (previa) { video.srcObject = stream; video.muted = true; video.play().catch(() => {}); }
   atualizarSom();
 }
 
@@ -316,7 +340,7 @@ function assistir(sala) {
         if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) status('A transmissão terminou ou a conexão caiu.', true);
       };
       pc.ontrack = ev => {
-        video.srcObject = ev.streams[0]; video.muted = true; video.play();
+        video.srcObject = ev.streams[0]; video.muted = true; video.play().catch(() => {});
         status('Conectando o vídeo…');
         for (const r of pc.getReceivers()) {   // menor atraso possível
           try { r.jitterBufferTarget = 150; } catch (e) {}   // 0,15 s de colchão: bem pouco atraso e sem tremer
@@ -328,7 +352,8 @@ function assistir(sala) {
       fila = [];
       const resp = await pc.createAnswer();
       resp.sdp = altaQualidade(resp.sdp, 3000, 8000, 20000);
-      await pc.setLocalDescription(resp);
+      try { await pc.setLocalDescription(resp); }
+      catch (e) { console.warn('SDP ajustado recusado', e); await pc.setLocalDescription(await pc.createAnswer()); }
       enviar('host', 'answer', pc.localDescription.toJSON());
     } else if (m.type === 'ice') {
       c.rec++; if (pc) painel('Espectador', pc, c);
